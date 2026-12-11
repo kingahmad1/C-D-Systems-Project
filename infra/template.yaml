@@ -1,0 +1,215 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Cloud-based parallel data processing service
+
+Parameters:
+  AllowedOrigin:
+    Type: String
+    Default: '*'
+  Passcode:
+    Type: String
+    Default: ''
+    NoEcho: true
+  ApiCodeKey:
+    Type: String
+    Default: ''
+    Description: S3 key of the backend JAR inside the data bucket
+
+Conditions:
+  HasApi: !Not [!Equals [!Ref ApiCodeKey, '']]
+
+Resources:
+  DataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins: [!Ref AllowedOrigin]
+            AllowedMethods: [GET, PUT]
+            AllowedHeaders: ['*']
+
+  DatasetsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+
+  JobsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+
+  SparkJobRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: glue.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+      Policies:
+        - PolicyName: data-bucket-access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub '${DataBucket.Arn}/*'
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt DataBucket.Arn
+
+  SparkJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: dataservice-spark
+      Role: !GetAtt SparkJobRole.Arn
+      GlueVersion: '5.1'
+      WorkerType: G.1X
+      NumberOfWorkers: 3
+      Timeout: 30
+      MaxRetries: 0
+      ExecutionProperty:
+        MaxConcurrentRuns: 2
+      Command:
+        Name: glueetl
+        ScriptLocation: !Sub 's3://${DataBucket}/scripts/entry.scala'
+      DefaultArguments:
+        '--job-language': scala
+        '--class': GlueApp
+        '--extra-jars': !Sub 's3://${DataBucket}/scripts/spark-jobs.jar'
+        '--enable-spark-ui': 'true'
+        '--spark-event-logs-path': !Sub 's3://${DataBucket}/spark-logs/'
+
+  ApiRole:
+    Type: AWS::IAM::Role
+    Condition: HasApi
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: api-access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub '${DataBucket.Arn}/*'
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt DataBucket.Arn
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:Scan]
+                Resource:
+                  - !GetAtt DatasetsTable.Arn
+                  - !GetAtt JobsTable.Arn
+              - Effect: Allow
+                Action: [glue:StartJobRun, glue:GetJobRun]
+                Resource: !Sub 'arn:aws:glue:${AWS::Region}:${AWS::AccountId}:job/${SparkJob}'
+
+  ApiFunction:
+    Type: AWS::Lambda::Function
+    Condition: HasApi
+    Properties:
+      Runtime: java17
+      Handler: com.dataservice.api.Handler::handleRequest
+      Role: !GetAtt ApiRole.Arn
+      MemorySize: 1024
+      Timeout: 29
+      Code:
+        S3Bucket: !Ref DataBucket
+        S3Key: !Ref ApiCodeKey
+      Environment:
+        Variables:
+          PASSCODE: !Ref Passcode
+          BUCKET: !Ref DataBucket
+          DATASETS_TABLE: !Ref DatasetsTable
+          JOBS_TABLE: !Ref JobsTable
+          SPARK_JOB: !Ref SparkJob
+
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Condition: HasApi
+    Properties:
+      Name: dataservice-api
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins: [!Ref AllowedOrigin]
+        AllowMethods: [GET, POST]
+        AllowHeaders: [content-type, x-passcode]
+
+  ApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Condition: HasApi
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt ApiFunction.Arn
+      PayloadFormatVersion: '2.0'
+
+  ApiRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Condition: HasApi
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: $default
+      Target: !Sub 'integrations/${ApiIntegration}'
+
+  ApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Condition: HasApi
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingRateLimit: 10
+        ThrottlingBurstLimit: 20
+
+  ApiPermission:
+    Type: AWS::Lambda::Permission
+    Condition: HasApi
+    Properties:
+      FunctionName: !Ref ApiFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*'
+
+Outputs:
+  ApiUrl:
+    Condition: HasApi
+    Value: !GetAtt HttpApi.ApiEndpoint
+  BucketName:
+    Value: !Ref DataBucket
+  DatasetsTableName:
+    Value: !Ref DatasetsTable
+  JobsTableName:
+    Value: !Ref JobsTable
+  SparkJobName:
+    Value: !Ref SparkJob
